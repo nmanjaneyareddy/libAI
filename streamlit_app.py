@@ -880,48 +880,78 @@ def context_for_model(results: list[dict]) -> str:
 
 
 def keep_approved_links(answer: str, links: list[tuple[str, str]]) -> str:
-    """Keep inline links only when their destinations are in captured data."""
     approved = {}
-    for label, url in links:
-        canonical = absolute_url(url, LIBRARY_HOME, preserve_query=True)
-        if canonical:
-            approved[canonical] = (label, url)
     protected = []
 
-    def protect(label: str, destination: str) -> str:
-        canonical = absolute_url(unescape(destination.strip()), LIBRARY_HOME,
-                                 preserve_query=True)
+    for label, url in links:
+        canonical = absolute_url(
+            url, LIBRARY_HOME, preserve_query=True
+        )
+        if canonical:
+            approved[canonical] = (label, url)
+
+    def protect(label, destination):
+        canonical = absolute_url(
+            unescape(destination.strip()),
+            LIBRARY_HOME,
+            preserve_query=True
+        )
+
         record = approved.get(canonical)
+
         if not record:
             return label
-        safe_label = clean(label or record[0]).replace("[", "").replace("]", "")
+
+        safe_label = clean(label or record[0])
+        safe_label = safe_label.replace("[", "").replace("]", "")
         safe_label = safe_label.replace("`", "")
-        protected.append(f"[{safe_label}](<{record[1]}>)")
-        return f"\uE000LIBAI_LINK_{len(protected) - 1}\uE001"
 
-    # Turn code-wrapped URLs into ordinary links, then validate Markdown,
-    # autolinks and bare URLs. Protect accepted links before stripping others.
-    # Convert HTML line breaks into Markdown-compatible line breaks
+        protected.append(
+            f"[{safe_label}](<{record[1]}>)"
+        )
+
+        return f"\uE000LIBAI_LINK_{len(protected)-1}\uE001"
+
+    # Normalize HTML line breaks
     answer = re.sub(r"(?i)<br\s*/?>", "\n", answer)
-    
-    # Handle escaped HTML line breaks
     answer = re.sub(r"(?i)&lt;br\s*/?&gt;", "\n", answer)
-    
-    # Remove excess blank lines
-    answer = re.sub(r"\n{3,}", "\n\n", answer)
-    
-    # Normalize spaces without removing line breaks
-    answer = re.sub(r"[ \t]+", " ", answer).strip()
 
-    def bare_link(match) -> str:
+    # Protect existing Markdown hyperlinks first
+    answer = re.sub(
+        r"\[([^\]\n]*)\]\(\s*(?:<([^<>\n]+)>|([^\s)]+))\s*\)",
+        lambda m: protect(
+            m.group(1), m.group(2) or m.group(3)
+        ),
+        answer
+    )
+
+    # Protect HTML-style autolinks
+    answer = re.sub(
+        r"<(https?://[^<>\s]+)>",
+        lambda m: protect("", m.group(1)),
+        answer
+    )
+
+    # Process remaining bare URLs
+    def bare_link(match):
         raw = match.group(0)
         destination = raw.rstrip(".,;:!")
         suffix = raw[len(destination):]
         return protect("", destination) + suffix
 
-    answer = re.sub(r"https?://[^\s<>\x60\x22\x27)]+", bare_link, answer)
+    answer = re.sub(
+        r"https?://[^\s<>\x60\x22\x27)]+",
+        bare_link,
+        answer
+    )
+
+    # Restore verified hyperlinks
     for index, link in enumerate(protected):
-        answer = answer.replace(f"\uE000LIBAI_LINK_{index}\uE001", link)
+        answer = answer.replace(
+            f"\uE000LIBAI_LINK_{index}\uE001",
+            link
+        )
+
     return answer.strip()
 
 def append_relevant_links(answer: str, links: list[tuple[str, str]]) -> str:
