@@ -34,7 +34,7 @@ KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 URLS_FILE = KNOWLEDGE_DIR / "urls.txt"
 OLLAMA_URL = "https://ollama.com/api/chat"
 DEFAULT_MODEL = "gpt-oss:120b"
-VERSION = "5.0.0-INTELLIGENT-LINKS"
+VERSION = "5.1.0-VERIFIED-LINKS"
 LIBRARY_HOME = "https://library.iimb.ac.in/"
 LIBRARY_WEBSITE = "https://library.iimb.ac.in/library"
 PRIORITY_URLS = [
@@ -789,9 +789,10 @@ def read_seeds() -> list[str]:
     # Main website and guide directory are always crawled automatically.
     # Additional URLs in the existing knowledge/urls.txt are optional.
     links = list(dict.fromkeys(PRIORITY_URLS + [
+        LIBRARY_WEBSITE,
         LIBRARY_HOME,
         urljoin(LIBRARY_HOME, "guides"),
-        urljoin(LIBRARY_HOME, "daz"),
+        urljoin(LIBRARY_HOME, "database/a-z"),
         urljoin(LIBRARY_HOME, "emd"),
         urljoin(LIBRARY_HOME, "pa/au"),
     ]))
@@ -903,79 +904,14 @@ def context_for_model(results: list[dict]) -> str:
     return "\n\n".join(blocks)
 
 
-def keep_approved_links(answer: str, links: list[tuple[str, str]]) -> str:
-    approved = {}
-    protected = []
-
-    for label, url in links:
-        canonical = absolute_url(
-            url, LIBRARY_HOME, preserve_query=True
-        )
-        if canonical:
-            approved[canonical] = (label, url)
-
-    def protect(label, destination):
-        canonical = absolute_url(
-            unescape(destination.strip()),
-            LIBRARY_HOME,
-            preserve_query=True
-        )
-
-        record = approved.get(canonical)
-
-        if not record:
-            return label
-
-        safe_label = clean(label or record[0])
-        safe_label = safe_label.replace("[", "").replace("]", "")
-        safe_label = safe_label.replace("`", "")
-
-        protected.append(
-            f"[{safe_label}](<{record[1]}>)"
-        )
-
-        return f"\uE000LIBAI_LINK_{len(protected)-1}\uE001"
-
-    # Normalize HTML line breaks
+def keep_approved_links(answer, links):
+    """Model supplies prose only. All clickable URLs are rendered separately."""
     answer = re.sub(r"(?i)<br\s*/?>", "\n", answer)
-    answer = re.sub(r"(?i)&lt;br\s*/?&gt;", "\n", answer)
-
-    # Protect existing Markdown hyperlinks first
-    answer = re.sub(
-        r"\[([^\]\n]*)\]\(\s*(?:<([^<>\n]+)>|([^\s)]+))\s*\)",
-        lambda m: protect(
-            m.group(1), m.group(2) or m.group(3)
-        ),
-        answer
-    )
-
-    # Protect HTML-style autolinks
-    answer = re.sub(
-        r"<(https?://[^<>\s]+)>",
-        lambda m: protect("", m.group(1)),
-        answer
-    )
-
-    # Process remaining bare URLs
-    def bare_link(match):
-        raw = match.group(0)
-        destination = raw.rstrip(".,;:!")
-        suffix = raw[len(destination):]
-        return protect("", destination) + suffix
-
-    answer = re.sub(
-        r"https?://[^\s<>\x60\x22\x27)]+",
-        bare_link,
-        answer
-    )
-
-    # Restore verified hyperlinks
-    for index, link in enumerate(protected):
-        answer = answer.replace(
-            f"\uE000LIBAI_LINK_{index}\uE001",
-            link
-        )
-
+    answer = re.sub(r"!?\[([^\]\n]*)\]\(\s*(?:<[^<>\n]*>|[^)\n]*)\)", r"\1", answer)
+    answer = re.sub(r"<?https?://[^\s<>`\]]+>?", "", answer)
+    answer = re.sub(r"`{2,}", "", answer)
+    answer = re.sub(r"(?m)^\s*\*{1,4}\s*$", "", answer)
+    answer = re.sub(r"(?m)^\s*(?:\*\*)?(?:relevant links|source links|official links)(?:\*\*)?:?\s*$", "", answer, flags=re.I)
     return answer.strip()
 
 def append_relevant_links(answer: str, links: list[tuple[str, str]]) -> str:
@@ -1023,10 +959,10 @@ def call_ollama(question: str, context: str, history: list[dict],
               "CURRENT QUESTION:\n" + question + "\n\n" +
               "Answer the current question DIRECTLY using the factual CONTENT above. "
               "If the answer includes hours or dates, state the actual values and exceptions. "
-              "Do not give only a link.")
+              "Do not give only a link. IMPORTANT: return prose only, no URLs, Markdown hyperlinks, empty backticks or link placeholders. Python displays all links separately.")
     payload = {
         "model": model,
-        "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT + "\nFINAL OUTPUT RULE: Never output URLs or Markdown links. Python renders links separately. Refer to resources by name only."},
                      {"role": "user", "content": prompt}],
         "stream": False,
         "options": {"temperature": 0.2, "num_predict": 1400},
@@ -1225,6 +1161,30 @@ def safe_link(raw, base=""):
         return ""
 
 
+# Core destinations checked against the official library website, 16 Dec 2026.
+CORE_LINKS = {
+    "home": ("IIMB Library website", LIBRARY_WEBSITE),
+    "databases": ("Databases A–Z", LIBRARY_HOME + "database/a-z"),
+    "remote": ("MyLOFT – Remote access", "https://app.myloft.xyz/user/login"),
+    "standalone": ("Book standalone databases", "https://iimb.libcal.com/spaces?c=0&gid=12969&lid=7248"),
+}
+
+def core_route(question):
+    q = clean(question).lower().replace("webiste", "website").replace("’", "'")
+    if re.fullmatch(r"(?:please )?(?:(?:get|give|send|share|show)(?: me)? (?:the )?)?(?:iim ?b(?:angalore)? )?(?:library(?:'s)? )?(?:web\s*site|site|homepage|home page|webpage|url|web address)(?: link| url| address)?[?.! ]*", q):
+        return "home"
+    if re.fullmatch(r"(?:please )?(?:(?:how (?:can|do|to|should) (?:i |we )?(?:to )?)|(?:where (?:can|do) i )|(?:(?:give|show|send|get|list|share)(?: me)? ))?(?:(?:access|find|use|browse|search|the|all|online|subscribed|library|iimb|e|electronic)[ -]+)*(?:databases?|databases? a[ –-]*z|databases? a to z)(?: (?:link|list|page|at iimb|in (?:the )?library|online|access))?[?.! ]*", q):
+        return "databases"
+    return ""
+
+def core_links(question):
+    route = core_route(question)
+    if route == "home":
+        return [CORE_LINKS["home"]]
+    if route == "databases":
+        return [CORE_LINKS[k] for k in ("databases", "remote", "standalone")]
+    return []
+
 class HyperlinkIndex:
     def __init__(self, chunks):
         self.records = []
@@ -1277,6 +1237,8 @@ class HyperlinkIndex:
         for key, aliases in LINK_ALIASES.items():
             if key in intents or key in question.lower():
                 expanded |= link_terms(aliases)
+        if not expanded:
+            return []
         evidence = link_terms(" ".join(r.get("text", "") for r in results))
         answer_terms = link_terms(answer) & evidence
         retrieved = {r.get("url") for r in results if r.get("url")}
@@ -1294,8 +1256,10 @@ class HyperlinkIndex:
             fuzzy = set()
             if not direct and not local:
                 fuzzy = {q for q in focus if len(q)>=5 and any(len(t)>=5 and abs(len(t)-len(q))<=2 and SequenceMatcher(None,q,t).ratio()>=.83 for t in r["strong"])}
-            if not (direct or local or alias or fuzzy):
-                continue
+            # Context alone must not promote an unrelated named destination.
+            if not (direct or fuzzy or (expanded & r["strong"])):
+                if not (local and r["kind"] == "access" and re.search(r"\b(booking|book|register|login|access|application|form)\b", r["label"], re.I) and len(r["nearby"]) <= 70):
+                    continue
             def weight(terms):
                 return sum(1 + math.log1p(self.n/(1+self.frequency.get(t,0))) for t in terms)
             score = 5*weight(direct) + 2.3*weight(local) + 1.4*weight(alias-focus) + 3*weight(fuzzy)
@@ -1314,6 +1278,9 @@ class HyperlinkIndex:
         return ranked
 
     def select(self, question, results, answer=""):
+        fixed = core_links(question)
+        if fixed:
+            return fixed
         ranked = self.rank(question, results, answer)
         output, seen = [], set()
         for kind, limit in (("access", 3), ("source", 1)):
@@ -1333,14 +1300,21 @@ class HyperlinkIndex:
         return output[:MAX_OFFICIAL_LINKS]
 
 
-def show_links(links: list[tuple[str, str]]) -> None:
+def show_links(links):
     if not links:
         return
     st.markdown("**Relevant links**")
+    seen = set()
     for title, url in links:
-        # Titles were generated from official source metadata, not the model.
-        title = title.replace("[", "").replace("]", "")
-        st.markdown(f"- [{title}](<{url}>)")
+        if not safe_link(url) or url in seen:
+            continue
+        seen.add(url)
+        title = clean(title).replace("[", "").replace("]", "")
+        # Native Streamlit link buttons avoid Markdown escaping problems.
+        if hasattr(st, "link_button"):
+            st.link_button(title, url)
+        else:
+            st.markdown(f"[{title}]({url.replace('(', '%28').replace(')', '%29')})")
 
 
 # --- Streamlit user interface ---
@@ -1428,26 +1402,21 @@ if question and question.strip():
                 if results:
                     st.json([{"title": r["source"], "url": r.get("url", ""),
                               "score": r["score"], "preview": r["text"][:400]} for r in results])
-        website_text = re.sub(
-            r"\bwebiste\b", "website", clean(question).lower()
-        )
-
-        website_question = bool(re.search(
-            r"\b(library(?:'s)?\s+(?:website|webpage|homepage|url|web address)|"
-            r"website of (?:the )?(?:iimb )?library)\b",
-            website_text,
-        )) or website_text in {"website", "website link", "website address"}
-
-        if website_question:
-            answer = (
-                "The IIM Bangalore Library website is: "
-                f"[IIMB Library Website](<{LIBRARY_WEBSITE}>)."
-            )
-            links = []
+        route = core_route(question)
+        if route == "home":
+            answer = "Visit the official IIM Bangalore Library website using the link below."
+            links = core_links(question)
+            st.markdown(answer)
+        elif route == "databases":
+            answer = ("Open Databases A–Z and choose the database you need. "
+                      "Access requirements vary by resource and user eligibility. "
+                      "For eligible off-campus access, use MyLOFT. "
+                      "For standalone databases, use the booking portal and visit the designated Library facility.")
+            links = core_links(question)
             st.markdown(answer)
         elif not results:
             links = index.link_index.select(retrieval_question, [])
-            answer = append_relevant_links(NOT_FOUND, links)
+            answer = NOT_FOUND
             st.markdown(answer)
         else:
             with st.spinner("Preparing a detailed answer..."):
@@ -1462,7 +1431,6 @@ if question and question.strip():
                         answer = call_ollama(question, context, previous, approved_links)
                     links = index.link_index.select(retrieval_question, results, answer)
                     answer = keep_approved_links(answer, approved_links + links)
-                    answer = append_relevant_links(answer, links)
                     st.markdown(answer)
                     if diagnostics:
                         with st.expander("Hyperlink ranking diagnostics"):
@@ -1471,5 +1439,6 @@ if question and question.strip():
                 except RuntimeError as exc:
                     answer, links = str(exc), []
                     st.error(answer)
+        show_links(links)
         st.session_state.messages.append({"role": "assistant", "content": answer,
-                                          "links": links, "links_in_content": True})
+                                          "links": links, "links_in_content": False})
