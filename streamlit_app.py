@@ -5,6 +5,7 @@ Requires the existing repository's requirements.txt and assets/ directory.
 """
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import csv
 import io
 import ipaddress
@@ -33,7 +34,7 @@ KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 URLS_FILE = KNOWLEDGE_DIR / "urls.txt"
 OLLAMA_URL = "https://ollama.com/api/chat"
 DEFAULT_MODEL = "gpt-oss:120b"
-VERSION = "4.5.0-LINKS-IN-ANSWERS"
+VERSION = "5.0.0-INTELLIGENT-LINKS"
 LIBRARY_HOME = "https://library.iimb.ac.in/"
 LIBRARY_WEBSITE = "https://library.iimb.ac.in/library"
 PRIORITY_URLS = [
@@ -230,7 +231,9 @@ def absolute_url(link: str, base: str, preserve_query: bool = False) -> str:
     link = clean(link)
     if not link or link.lower().startswith(("#", "javascript:", "mailto:", "tel:", "data:")):
         return ""
-    resolved, _ = urldefrag(urljoin(base, link))
+    resolved = urljoin(base, link)
+    if not preserve_query:
+        resolved, _ = urldefrag(resolved)
     parsed = urlparse(resolved)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         return ""
@@ -246,7 +249,7 @@ def absolute_url(link: str, base: str, preserve_query: bool = False) -> str:
             parsed.query, keep_blank_values=False) if key.lower() in PAGE_QUERY_KEYS))
         path = parsed.path.rstrip("/") or "/"
     return parsed._replace(netloc=parsed.netloc.lower(), path=path,
-                           query=query, fragment="").geturl()
+                           query=query, fragment=parsed.fragment if preserve_query else "").geturl()
 
 
 def download(url: str) -> tuple[bytes, str, str]:
@@ -423,12 +426,29 @@ def worksheet_chunks(rows, source: str, sheet: str, url: str = "", priority: int
 
 
 def extract_xlsx(payload: bytes, source: str, url: str = "", priority: int = 0) -> list[dict]:
-    workbook = load_workbook(io.BytesIO(payload), read_only=True, data_only=True)
+    workbook = load_workbook(io.BytesIO(payload), read_only=False, data_only=False)
     result = []
     try:
         for sheet in workbook.worksheets:
-            rows = enumerate(sheet.values, 1)
-            result.extend(worksheet_chunks(rows, source, sheet.title, url, priority))
+            rows = []
+            links = []
+            for number, cells in enumerate(sheet.iter_rows(), 1):
+                values = [cell.value for cell in cells]
+                context = " | ".join(clean(v) for v in values if v is not None)[:1200]
+                for cell in cells:
+                    target = getattr(cell.hyperlink, "target", None) if cell.hyperlink else None
+                    if not target and isinstance(cell.value, str):
+                        match = re.match(r'(?i)=HYPERLINK\(\s*"([^"]+)"', cell.value)
+                        target = match.group(1) if match else None
+                    if target:
+                        links.append((clean(cell.value) or str(target), str(target), context))
+                rows.append((number, values))
+            parts = worksheet_chunks(rows, source, sheet.title, url, priority)
+            if links and not parts:
+                parts = chunks_from_text(sheet.title, source, url, priority)
+            for part in parts:
+                part["page_links"] = links
+            result.extend(parts)
     finally:
         workbook.close()
     return result
@@ -547,7 +567,9 @@ def extract_html(payload: bytes, url: str) -> tuple[list[dict], list[str]]:
     if desc and desc.lower() not in content[:500].lower():
         content = f"{desc}\n{content}"
     if not content or len(content) < 30:
-        return [], discovered
+        if not page_links:
+            return [], discovered
+        content = title + "\n" + "\n".join(label for label, _, _ in page_links)
     priority = 4 if url.rstrip("/") in [v.rstrip("/") for v in PRIORITY_URLS] else 1
     chunks = chunks_from_text(content, title, url, priority)
     # Title MUST accompany each chunk, including later subpage paragraphs:
@@ -612,7 +634,7 @@ def crawl_urls(seeds: list[str]) -> tuple[list[dict], list[str], set[str]]:
                 seen.add(url)
                 batch.append((url, depth))
             if not batch:
-                break
+                continue
             futures = {pool.submit(fetch_source, url): (url, depth) for url, depth in batch}
             for future in as_completed(futures):
                 url, depth = futures[future]
@@ -827,7 +849,9 @@ def build_index() -> tuple[BM25Index, list[str], int]:
     chunks.extend(web_items)
     failures.extend(web_failures)
     source_names.update(web_sources)
-    return BM25Index(chunks), failures, len(source_names)
+    index = BM25Index(chunks)
+    index.link_index = HyperlinkIndex(chunks)
+    return index, failures, len(source_names)
 
 
 def prior_topic(messages: list[dict], question: str) -> str:
@@ -1158,205 +1182,155 @@ def _short_source_title(source: str, url: str) -> str:
     return label[:65]
 
 
-def response_links(question: str, results: list[dict],
-                   answer: str = "") -> list[tuple[str, str]]:
-    """Select a relevant official source page and access URLs captured there.
+# Independent hyperlink index: all indexed sources, not just retrieved chunks.
+LINK_GENERIC = set(tokenize("access links link online login website page official direct use get open launch visit click here button select available want need find know provide explain service services guide home information resource resources database databases library libraries iimb account user please can could would should need using via www https http com org edu ac in html php"))
+LINK_ALIASES = {
+    "remote access": "myloft off campus outside campus remote access remotexs",
+    "catalogue": "opac catalogue catalog search books library catalogue",
+    "discussion room": "discussion room group study room booking reservation",
+    "membership": "external membership application form eligibility visitor membership",
+    "renewal": "renew renewal opac catalogue circulation",
+    "opening hours": "opening hours timings working hours transaction hours",
+    "librarian identity": "librarian in charge deputy librarian",
+}
 
-    Link destinations come from the indexed page, never from generated text.
-    A missing or irrelevant source is not replaced with a guessed URL.
-    """
-    # Do not display source links for greetings or acknowledgements.
-    if re.fullmatch(
-        r"(?:hi|hello|hey|good morning|good afternoon|good evening|"
-        r"thanks|thank you)[\s!.,?]*",
-        question.strip(),
-        flags=re.IGNORECASE,
-    ):
-        return []
-    intents = set(detect_intents(question))
-    q_lower = clean(question).lower()
-    if "librarian identity" in intents and re.search(
-        r"\b(?:iim\s+(?:kozhikode|calcutta|ahmedabad|lucknow|indore|"
-        r"ranchi|udaipur|visakhapatnam)|iimk|iima|iimc|iiml|iimr|iimu)\b",
-        q_lower,
-    ):
-        intents.discard("librarian identity")
+def link_terms(value):
+    return set(tokenize(value)) - LINK_GENERIC
 
-    # Use the same tokenizer for exclusions as for query terms: it stems
-    # 'resources' to 'resource', 'access' to 'acces', etc.
-    generic = set(tokenize(
-        "library libraries iimb database databases resource resources information "
-        "access link links online login website page official direct use get "
-        "open launch visit register booking book download available want need "
-        "find know provide explain service services guide home about"
-        " click here button select selected item items step steps tab account "
-        "credentials username sign confirmation process"
-    ))
-    focus = set(tokenize(question)) - generic
-    if "remote access" in intents:
-        focus.update(tokenize("remote MyLOFT RemoteXs"))
-    expanded = set(tokenize(search_query(question))) - generic
-    about_request = bool(re.search(r"\b(about|overview|history|introduction)\b", q_lower))
-    sources = []
-    for position, item in enumerate(results):
-        kind = item.get("kind", "")
-        if kind == "leadership" and "librarian identity" not in intents:
-            continue
-        if kind == "opening_hours" and "opening hours" not in intents:
-            continue
-        raw_url = clean(item.get("url", ""))
-        if not raw_url:
-            match = re.search(
-                r"(?im)^Official source:\s*(https?://[^\s<>)]+)",
-                str(item.get("text", "")),
-            )
-            raw_url = match.group(1) if match else ""
-        source_url = _official_url(raw_url)
-        if not source_url:
-            continue
-        path = urlparse(source_url).path
-        title = _short_source_title(str(item.get("source", "")), source_url)
-        title = title or "Official Library information"
-        page_info = OFFICIAL_PAGE_LABELS.get(path)
-        matched_intent = False
-        if page_info:
-            page_intent = page_info[1]
-            if page_intent == "about library":
-                matched_intent = about_request and not intents
-            elif page_intent == "staff directory":
-                matched_intent = "directory" in q_lower or "staff list" in q_lower
-            else:
-                matched_intent = page_intent in intents
-            if not matched_intent:
-                continue
-        title_terms = set(tokenize(title + " " + path)) - generic
-        content_terms = set(tokenize(str(item.get("text", "")))) - generic
-        # Names such as Prowess may appear in the content of a category page
-        # whose title is only 'Company / Industry Information'.
-        link_terms = set()
-        for entry in item.get("page_links", []):
-            if len(entry) == 3:
-                label, destination, context = entry
-                link_terms.update(tokenize(str(label) + " " + str(context)
-                                           + " " + str(destination)))
-        topic_match = bool(focus & (title_terms | content_terms | link_terms))
-        related_title = expanded & title_terms
-        if not (matched_intent or topic_match or related_title):
-            continue
-        score = (10 * len(focus & title_terms)
-                 + 2 * len(focus & content_terms)
-                 + 3 * len(focus & link_terms)
-                 + 2 * len(related_title)
-                 + (40 if matched_intent else 0)
-                 + min(float(item.get("score", 0)), 100) / 20
-                 - position * 0.2)
-        sources.append((score, item, source_url, title))
-    if not sources:
-        return []
-    sources.sort(key=lambda entry: entry[0], reverse=True)
-    _, selected, source_url, title = sources[0]
-    links = [(f"Source Link: {title}", source_url)]
-    seen = {source_url}
-    # The answer supplies names of services used in the supported steps (e.g.
-    # OPAC). Only terms also present in retrieved factual text may contribute.
-    # Generated URLs are never candidates.
-    evidence_terms = set(tokenize(" ".join(
-        str(item.get("text", "")) for _, item, _, _ in sources
-    )))
-    answer_terms = (set(tokenize(answer)) & evidence_terms) - generic
-    answer_terms -= set(tokenize(
-        "your their its these those then also each all first next new "
-        "search renew reserve login password log click account select"
-    ))
-    action_pattern = (
-        r"\b(access|login|log in|sign in|open|launch|visit|register|registration|"
-        r"booking|book|enter|click here|download|renew|reserve|request|search|"
-        r"catalogue|catalog|opac|reset|password|apply|application|form)\b"
-    )
-    candidates = []
-    term_destinations = {}
-    for source_rank, (_, item, page_url, _) in enumerate(sources):
-        for entry in item.get("page_links", []):
-            if len(entry) != 3:
-                continue
-            label, raw_url, nearby = map(str, entry)
-            url = absolute_url(raw_url, page_url, preserve_query=True)
-            if not url or url in seen or is_outdated_source(url):
-                continue
-            parsed = urlparse(url)
-            label_lower = label.lower()
-            if re.search(r"\b(handout|profile|copyright|privacy|terms)\b", label_lower) and not re.search(
-                r"\b(handout|profile|copyright|privacy|terms)\b", q_lower
-            ):
-                continue
-            label_terms = set(tokenize(label)) - generic
-            url_terms = set(tokenize((parsed.hostname or "") + " " + parsed.path)) - generic
-            context_terms = set(tokenize(nearby)) - generic
-            direct = focus & (label_terms | url_terms)
-            context_match = len(focus & context_terms)
-            # Match names in the answer to link labels. Generic 'click here'
-            # buttons need supporting names in their immediate context.
-            answer_label = len(answer_terms & label_terms)
-            answer_context = len(answer_terms & context_terms)
-            action = bool(re.search(action_pattern, label_lower))
-            linked_topic = bool(direct or (action and context_match))
-            supported_action = bool(action and (
-                answer_label or (answer_context >= 2 and context_match)
-            ))
-            if not (linked_topic or supported_action):
-                continue
-            # Do not suggest a password-reset destination for an ordinary login
-            # request, or an account registration form merely for a book loan.
-            password_action = bool(re.search(r"\b(forgot|reset|password)\b", label_lower))
-            if password_action and not re.search(
-                r"\b(forgot|forgotten|reset|password)\b", q_lower
-            ):
-                continue
-            score = (len(direct) * 16 + context_match * 3
-                     + answer_label * 5 + min(answer_context, 4)
-                     + (4 if action else 0) + 2 / (1 + source_rank)
-                     + (2 if parsed.scheme == "https" else 0))
-            candidates.append((score, label, url, len(direct), context_match,
-                               supported_action, action, direct, context_terms))
-            for term in direct:
-                term_destinations.setdefault(term, set()).add(url)
-    candidates.sort(key=lambda entry: entry[0], reverse=True)
-    # Prefer distinctive topic names over shared brands. This supports both
-    # 'CMIE Prowess' and 'CMIE Prowess and CapExdx' without selecting every
-    # other CMIE product on the same page.
-    lowest_frequency = min((len(urls) for urls in term_destinations.values()), default=0)
-    specific_terms = {term for term, urls in term_destinations.items()
-                      if len(urls) <= max(2, lowest_frequency * 2)}
-    direct_hosts = {urlparse(entry[2]).hostname for entry in candidates if entry[3]}
-    destinations = set()
-    for (_, label, url, direct_count, context_match, supported_action, action,
-         direct_terms, context_terms) in candidates:
-        # When a platform has an explicit action for this query, suppress
-        # other actions on that platform matched only through the answer.
-        if (not direct_count and not context_match
-                and urlparse(url).hostname in direct_hosts):
-            continue
-        if specific_terms:
-            if direct_terms and not direct_terms & specific_terms:
-                continue
-            if not direct_count and not context_terms & specific_terms and not supported_action:
-                continue
+
+def safe_link(raw, base=""):
+    """Only captured HTTP(S) destinations; no external URL fetching."""
+    raw = str(raw or "").strip()
+    if not raw or re.search(r'[\s<>"\\]', raw):
+        return ""
+    if not base and not raw.startswith(("http://", "https://")):
+        return ""
+    try:
+        url = absolute_url(raw, base, preserve_query=True)
         parsed = urlparse(url)
-        # Group equivalent HTTP/HTTPS action URLs. Keep the highest-ranked
-        # actual href; never manufacture a replacement destination or drop
-        # meaningful query parameters. Different bookings retain their URLs.
-        destination = ((parsed.hostname or "").lower(),
-                       parsed.path.rstrip("/") or "/",
-                       tuple(sorted(parse_qsl(parsed.query, keep_blank_values=True))))
-        if url in seen or destination in destinations:
-            continue
-        destinations.add(destination)
-        seen.add(url)
-        prefix = "Link" if action or parsed.hostname not in ALLOWED_CRAWL_HOSTS else "Related page"
-        links.append((f"{prefix}: {label}", url))
-        if len(links) >= MAX_OFFICIAL_LINKS:
-            break
-    return links[:MAX_OFFICIAL_LINKS]
+        host = parsed.hostname or ""
+        if not host or "." not in host or host.endswith((".local", ".internal", ".localhost")):
+            return ""
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return ""
+        except ValueError:
+            pass
+        if re.search(r"/(logout|signout|admin)(/|$)", parsed.path, re.I):
+            return ""
+        if is_outdated_source(url):
+            return ""
+        return url
+    except (ValueError, TypeError):
+        return ""
+
+
+class HyperlinkIndex:
+    def __init__(self, chunks):
+        self.records = []
+        seen = set()
+        def add(label, raw, nearby, item, kind):
+            origin = item.get("url", "")
+            url = safe_link(raw, origin)
+            if not url:
+                return
+            label = clean(label)[:160] or urlparse(url).hostname
+            context = clean(nearby)[:1200]
+            signature = (url, label.lower(), context.lower(), kind)
+            if signature in seen:
+                return
+            seen.add(signature)
+            path = urlparse(url).path
+            title = item.get("source", "")
+            strong = link_terms(label + " " + (urlparse(url).hostname or "") + " " + path)
+            self.records.append(dict(label=label, url=url, context=context,
+                source=origin, title=title, kind=kind, strong=strong,
+                nearby=link_terms(context), title_terms=link_terms(title),
+                text=label + " " + context + " " + title + " " + path))
+        for item in chunks:
+            origin = item.get("url", "")
+            text = item.get("text", "")
+            if origin:
+                title = _short_source_title(item.get("source", ""), origin) or item.get("source", "")
+                add(title, origin, text, item, "source")
+            for entry in item.get("page_links", []):
+                if len(entry) == 3:
+                    add(*entry, item, "access")
+            # Local documents and plain URLs: retain line-level evidence.
+            if not item.get("page_links"):
+                for line in text.splitlines():
+                    for match in re.finditer(r'https?://[^\s<>"`\]]+', line):
+                        raw = match.group().rstrip(".,;:!)")
+                        label = line[:match.start()].strip(" -:([") or urlparse(raw).hostname or "Resource"
+                        add(label[-140:], raw, line, item, "access")
+        self.frequency = Counter()
+        for record in self.records:
+            self.frequency.update(record["strong"])
+        self.n = max(len(self.records), 1)
+
+    def rank(self, question, results, answer=""):
+        if re.fullmatch(r"(?:hi|hello|hey|thanks|thank you|good morning|good evening)[\s!.,?]*", question.strip(), re.I):
+            return []
+        focus = link_terms(question)
+        intents = set(detect_intents(question))
+        expanded = set(focus)
+        for key, aliases in LINK_ALIASES.items():
+            if key in intents or key in question.lower():
+                expanded |= link_terms(aliases)
+        evidence = link_terms(" ".join(r.get("text", "") for r in results))
+        answer_terms = link_terms(answer) & evidence
+        retrieved = {r.get("url") for r in results if r.get("url")}
+        ranked = []
+        for r in self.records:
+            if r["kind"] == "source":
+                mapped = OFFICIAL_PAGE_LABELS.get(urlparse(r["url"]).path.rstrip("/"))
+                if mapped and mapped[1] not in intents and not (link_terms(mapped[0]) & focus):
+                    continue
+            if re.search(r"\b(reset|forgot|password)\b", r["label"], re.I) and not re.search(r"\b(reset|forgot|password)\b", question, re.I):
+                continue
+            direct = focus & r["strong"]
+            local = focus & r["nearby"]
+            alias = expanded & (r["strong"] | r["nearby"])
+            fuzzy = set()
+            if not direct and not local:
+                fuzzy = {q for q in focus if len(q)>=5 and any(len(t)>=5 and abs(len(t)-len(q))<=2 and SequenceMatcher(None,q,t).ratio()>=.83 for t in r["strong"])}
+            if not (direct or local or alias or fuzzy):
+                continue
+            def weight(terms):
+                return sum(1 + math.log1p(self.n/(1+self.frequency.get(t,0))) for t in terms)
+            score = 5*weight(direct) + 2.3*weight(local) + 1.4*weight(alias-focus) + 3*weight(fuzzy)
+            score += min(5, 1.2*len(answer_terms & r["strong"]))
+            if r["source"] in retrieved or r["url"] in retrieved:
+                score += 2
+            if r["kind"] == "access" and re.search(r"\b(access|login|book|download|apply|register|search|renew)\b", r["label"], re.I):
+                score += 2
+            if r["kind"] == "source" and urlparse(r["url"]).path.rstrip("/") in OFFICIAL_PAGE_LABELS:
+                mapped = OFFICIAL_PAGE_LABELS[urlparse(r["url"]).path.rstrip("/")]
+                if mapped[1] in intents:
+                    score += 30
+            if score >= 4:
+                ranked.append(dict(r, score=round(score,2), matched=sorted(direct|local|fuzzy), aliases=sorted(alias-focus)))
+        ranked.sort(key=lambda r: (-r["score"], r["url"], r["label"]))
+        return ranked
+
+    def select(self, question, results, answer=""):
+        ranked = self.rank(question, results, answer)
+        output, seen = [], set()
+        for kind, limit in (("access", 3), ("source", 1)):
+            group = [r for r in ranked if r["kind"] == kind]
+            count = 0
+            for r in group:
+                if count >= limit or r["score"] < group[0]["score"] * .55:
+                    break
+                if r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                label = r["label"]
+                if not link_terms(label) and r["matched"]:
+                    label += " – " + " ".join(r["matched"])
+                output.append(( ("Source: " if kind == "source" else "Access / related link: ") + label, r["url"]))
+                count += 1
+        return output[:MAX_OFFICIAL_LINKS]
 
 
 def show_links(links: list[tuple[str, str]]) -> None:
@@ -1396,6 +1370,8 @@ with st.sidebar:
                          and not item.get("kind")})
     st.metric("Website pages indexed", website_pages)
     st.metric("Searchable sections", len(index.chunks))
+    st.metric("Searchable hyperlinks", len(index.link_index.records))
+    st.caption("Version: " + VERSION)
     if website_pages == 0:
         st.warning("The public website could not be indexed. Only embedded/local "
                    "knowledge is available; check source loading or retry Refresh.")
@@ -1470,8 +1446,9 @@ if question and question.strip():
             links = []
             st.markdown(answer)
         elif not results:
-            answer, links = NOT_FOUND, []
-            st.info(answer)
+            links = index.link_index.select(retrieval_question, [])
+            answer = append_relevant_links(NOT_FOUND, links)
+            st.markdown(answer)
         else:
             with st.spinner("Preparing a detailed answer..."):
                 try:
@@ -1480,11 +1457,16 @@ if question and question.strip():
                     leadership = verified_librarian_answer(question, results)
                     hours = verified_hours_answer(question, results)
                     answer = "\n\n".join(part for part in (leadership, hours) if part)
+                    approved_links = index.link_index.select(retrieval_question, results)
                     if not answer:
-                        approved_links = response_links(retrieval_question, results)
                         answer = call_ollama(question, context, previous, approved_links)
-                    links = []
+                    links = index.link_index.select(retrieval_question, results, answer)
+                    answer = keep_approved_links(answer, approved_links + links)
+                    answer = append_relevant_links(answer, links)
                     st.markdown(answer)
+                    if diagnostics:
+                        with st.expander("Hyperlink ranking diagnostics"):
+                            st.json([{k: r[k] for k in ("label", "url", "source", "kind", "score", "matched", "aliases")} for r in index.link_index.rank(retrieval_question, results, answer)[:15]])
 
                 except RuntimeError as exc:
                     answer, links = str(exc), []
