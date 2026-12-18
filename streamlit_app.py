@@ -34,7 +34,7 @@ KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 URLS_FILE = KNOWLEDGE_DIR / "urls.txt"
 OLLAMA_URL = "https://ollama.com/api/chat"
 DEFAULT_MODEL = "gpt-oss:120b"
-VERSION = "5.1.0-VERIFIED-LINKS"
+VERSION = "5.2.0-STRICT-SOURCE-GROUNDING"
 LIBRARY_HOME = "https://library.iimb.ac.in/"
 LIBRARY_WEBSITE = "https://library.iimb.ac.in/library"
 PRIORITY_URLS = [
@@ -446,9 +446,14 @@ def extract_xlsx(payload: bytes, source: str, url: str = "", priority: int = 0) 
             parts = worksheet_chunks(rows, source, sheet.title, url, priority)
             if links and not parts:
                 parts = chunks_from_text(sheet.title, source, url, priority)
-            for part in parts:
-                part["page_links"] = links
             result.extend(parts)
+            for label, target, context in links:
+                evidence = chunks_from_text(
+                    f"{context}\n{label}: {target}", source, url, priority,
+                    location=sheet.title + " hyperlink row")
+                for part in evidence:
+                    part["page_links"] = [(label, target, context)]
+                result.extend(evidence)
     finally:
         workbook.close()
     return result
@@ -641,6 +646,13 @@ def crawl_urls(seeds: list[str]) -> tuple[list[dict], list[str], set[str]]:
                 try:
                     chunks, links = future.result()
                     if chunks:
+                        for chunk in chunks:
+                            origin = chunk.get("url", "")
+                            chunk["link_source_authorized"] = (
+                                bool(_official_url(origin))
+                                or (url in explicit_seeds and
+                                    absolute_url(origin, LIBRARY_HOME) == url)
+                            )
                         items.extend(chunks)
                         sources.add(url)
                     else:
@@ -889,7 +901,23 @@ def retrieve(index: BM25Index, question: str, history: list[dict]):
     return full_query, index.search(expanded)
 
 
+def context_results(results: list[dict]) -> list[dict]:
+    """Use only complete chunks that actually fit the model context."""
+    selected = []
+    budget = MAX_CONTEXT_CHARS
+    for item in results:
+        block = (f"[REFERENCE {len(selected)+1}]\nTITLE: {item['source']}\n"
+                 f"OFFICIAL URL: {item.get('url') or '(local source)'}\n"
+                 f"CONTENT:\n{item['text']}\n")
+        if len(block) + 2 > budget:
+            break
+        selected.append(item)
+        budget -= len(block) + 2
+    return selected
+
+
 def context_for_model(results: list[dict]) -> str:
+    results = context_results(results)
     blocks = []
     budget = MAX_CONTEXT_CHARS
     for number, item in enumerate(results, 1):
@@ -909,6 +937,11 @@ def keep_approved_links(answer, links):
     answer = re.sub(r"(?i)<br\s*/?>", "\n", answer)
     answer = re.sub(r"!?\[([^\]\n]*)\]\(\s*(?:<[^<>\n]*>|[^)\n]*)\)", r"\1", answer)
     answer = re.sub(r"<?https?://[^\s<>`\]]+>?", "", answer)
+    answer = re.sub(r"(?im)^\s*\[[^\]\n]+\]:[^\n]*$", "", answer)
+    answer = re.sub(r"!?(\[[^\]\n]*\])\s*\[[^\]\n]*\]", r"\1", answer)
+    answer = re.sub(r"(?i)\bwww\.[^\s<>`\]]+", "", answer)
+    # Prevent residual Markdown reference or malformed inline links.
+    answer = re.sub(r"(?<!\\)([\[\]])", r"\\\1", answer)
     answer = re.sub(r"`{2,}", "", answer)
     answer = re.sub(r"(?m)^\s*\*{1,4}\s*$", "", answer)
     answer = re.sub(r"(?m)^\s*(?:\*\*)?(?:relevant links|source links|official links)(?:\*\*)?:?\s*$", "", answer, flags=re.I)
@@ -1185,18 +1218,47 @@ def core_links(question):
         return [CORE_LINKS[k] for k in ("databases", "remote", "standalone")]
     return []
 
+def authorized_reference(item):
+    """Local knowledge, embedded verified records, official pages and explicit seeds."""
+    origin = item.get("url", "")
+    return (not origin or bool(_official_url(origin))
+            or item.get("link_source_authorized") is True)
+
+
+def reference_key(item):
+    return (item.get("source", ""), item.get("url", ""),
+            item.get("location", ""), item.get("text", ""))
+
+
+def literal_urls(text, origin=""):
+    destinations = set()
+    for match in re.finditer(r'https?://[^\s<>"`\]]+', text, re.I):
+        raw = match.group()
+        # Preserve legitimate balanced parentheses and query/fragment parts.
+        raw = raw.rstrip(".,;!")
+        while raw.endswith(")") and raw.count(")") > raw.count("("):
+            raw = raw[:-1]
+        captured = safe_link(raw, origin)
+        if captured:
+            destinations.add(captured)
+    return destinations
+
+
 class HyperlinkIndex:
     def __init__(self, chunks):
         self.records = []
         seen = set()
+        evidence_urls = set()
         def add(label, raw, nearby, item, kind):
             origin = item.get("url", "")
             url = safe_link(raw, origin)
-            if not url:
+            if not url or not authorized_reference(item):
+                return
+            if kind == "access" and url not in evidence_urls:
                 return
             label = clean(label)[:160] or urlparse(url).hostname
             context = clean(nearby)[:1200]
-            signature = (url, label.lower(), context.lower(), kind)
+            signature = (url, label.lower(), context.lower(), kind, reference_key(item))
             if signature in seen:
                 return
             seen.add(signature)
@@ -1205,11 +1267,13 @@ class HyperlinkIndex:
             strong = link_terms(label + " " + (urlparse(url).hostname or "") + " " + path)
             self.records.append(dict(label=label, url=url, context=context,
                 source=origin, title=title, kind=kind, strong=strong,
+                reference=reference_key(item),
                 nearby=link_terms(context), title_terms=link_terms(title),
                 text=label + " " + context + " " + title + " " + path))
         for item in chunks:
             origin = item.get("url", "")
             text = item.get("text", "")
+            evidence_urls = literal_urls(text, origin)
             if origin:
                 title = _short_source_title(item.get("source", ""), origin) or item.get("source", "")
                 add(title, origin, text, item, "source")
@@ -1239,11 +1303,17 @@ class HyperlinkIndex:
                 expanded |= link_terms(aliases)
         if not expanded:
             return []
+        approved_refs = {reference_key(item) for item in results if authorized_reference(item)}
+        if not approved_refs:
+            return []
         evidence = link_terms(" ".join(r.get("text", "") for r in results))
         answer_terms = link_terms(answer) & evidence
         retrieved = {r.get("url") for r in results if r.get("url")}
         ranked = []
         for r in self.records:
+            # A hit elsewhere in the website is NOT evidence for this answer.
+            if r["reference"] not in approved_refs:
+                continue
             if r["kind"] == "source":
                 mapped = OFFICIAL_PAGE_LABELS.get(urlparse(r["url"]).path.rstrip("/"))
                 if mapped and mapped[1] not in intents and not (link_terms(mapped[0]) & focus):
@@ -1256,10 +1326,22 @@ class HyperlinkIndex:
             fuzzy = set()
             if not direct and not local:
                 fuzzy = {q for q in focus if len(q)>=5 and any(len(t)>=5 and abs(len(t)-len(q))<=2 and SequenceMatcher(None,q,t).ratio()>=.83 for t in r["strong"])}
-            # Context alone must not promote an unrelated named destination.
-            if not (direct or fuzzy or (expanded & r["strong"])):
-                if not (local and r["kind"] == "access" and re.search(r"\b(booking|book|register|login|access|application|form)\b", r["label"], re.I) and len(r["nearby"]) <= 70):
+            # External destinations require exact question/intent evidence.
+            # Context alone is allowed only for genuinely generic action buttons.
+            generic_action = bool(re.fullmatch(
+                r"(?:click here|access|access now|login|log in|sign in|register|"
+                r"book|book now|booking form|download|application form|apply|"
+                r"visit website|view|open|link)", clean(r["label"]), re.I))
+            strong_match = direct or (expanded & r["strong"])
+            if r["kind"] == "access":
+                if not strong_match and not (generic_action and local):
                     continue
+                if focus and not direct and not (generic_action and (local or (alias and "remote access" in intents))):
+                    # Intent expansions cannot override specific query terms.
+                    if not (focus & r["nearby"]):
+                        continue
+            elif not (strong_match or local):
+                continue
             def weight(terms):
                 return sum(1 + math.log1p(self.n/(1+self.frequency.get(t,0))) for t in terms)
             score = 5*weight(direct) + 2.3*weight(local) + 1.4*weight(alias-focus) + 3*weight(fuzzy)
@@ -1273,7 +1355,17 @@ class HyperlinkIndex:
                 if mapped[1] in intents:
                     score += 30
             if score >= 4:
-                ranked.append(dict(r, score=round(score,2), matched=sorted(direct|local|fuzzy), aliases=sorted(alias-focus)))
+                ranked.append(dict(r, score=round(score,2), matched=sorted(direct|local|fuzzy),
+                                   exact=sorted(direct if not generic_action else direct | local),
+                                   aliases=sorted(alias-focus)))
+        # A distinctive named product (CMIE Prowess) must outrank another
+        # product matching only the shared brand (CMIE CapEx).
+        access_hits = [r for r in ranked if r["kind"] == "access"]
+        best_exact = max((len(r["exact"]) for r in access_hits), default=0)
+        if best_exact >= 2 and len(focus) >= 2:
+            strongest = [set(r["exact"]) for r in access_hits if len(r["exact"]) == best_exact]
+            ranked = [r for r in ranked if r["kind"] != "access"
+                      or not any(set(r["exact"]) < hit for hit in strongest)]
         ranked.sort(key=lambda r: (-r["score"], r["url"], r["label"]))
         return ranked
 
@@ -1329,7 +1421,10 @@ with right:
     st.title("Library AI Assistant")
 st.caption("Hi! 👋 Welcome to IIMB Library. I’m here to help you with library resources and services. How can I assist you today?")
 
-if "messages" not in st.session_state:
+if st.session_state.get("link_policy_version") != VERSION:
+    st.session_state.messages = []
+    st.session_state.link_policy_version = VERSION
+elif "messages" not in st.session_state:
     st.session_state.messages = []
 
 with st.spinner("Loading Library knowledge sources..."):
@@ -1393,6 +1488,7 @@ if question and question.strip():
         st.markdown("**AI Assistant**")
         links = []
         retrieval_question, results = retrieve(index, question, previous)
+        results = context_results(results)
         context = context_for_model(results)
         if diagnostics:
             with st.expander("Retrieval diagnostics", expanded=True):
@@ -1432,6 +1528,8 @@ if question and question.strip():
                     links = index.link_index.select(retrieval_question, results, answer)
                     answer = keep_approved_links(answer, approved_links + links)
                     st.markdown(answer)
+                    if not links and re.search(r"\b(link|url|website|access|download|portal)\b", question, re.I):
+                        st.caption("A relevant direct link could not be verified in the retrieved Library sources.")
                     if diagnostics:
                         with st.expander("Hyperlink ranking diagnostics"):
                             st.json([{k: r[k] for k in ("label", "url", "source", "kind", "score", "matched", "aliases")} for r in index.link_index.rank(retrieval_question, results, answer)[:15]])
