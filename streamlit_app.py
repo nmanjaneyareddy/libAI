@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urldefrag, urljoin, urlparse
 
 import requests
 import streamlit as st
+from voice_test.voice_module import transcribe_audio
 import xlrd
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
@@ -34,7 +35,7 @@ KNOWLEDGE_DIR = BASE_DIR / "knowledge"
 URLS_FILE = KNOWLEDGE_DIR / "urls.txt"
 OLLAMA_URL = "https://ollama.com/api/chat"
 DEFAULT_MODEL = "gpt-oss:120b"
-VERSION = "5.2.0-STRICT-SOURCE-GROUNDING"
+VERSION = "5.3.0-VOICE-ENABLED"
 LIBRARY_HOME = "https://library.iimb.ac.in/"
 LIBRARY_WEBSITE = "https://library.iimb.ac.in/library"
 PRIORITY_URLS = [
@@ -1476,7 +1477,43 @@ for item in st.session_state.messages:
         if item.get("links") and not item.get("links_in_content"):
             show_links(item["links"])
 
-question = st.chat_input("Ask your question here...", disabled=not bool(index.chunks))
+
+# --- Text and voice input integration ---
+user_input = st.chat_input(
+    "Type or speak your question...",
+    accept_audio=True,
+    audio_sample_rate=16000,
+    disabled=not bool(index.chunks)
+)
+
+question = ""
+
+if user_input is not None:
+
+    # Existing text input
+    if user_input.text:
+        question = user_input.text.strip()
+
+    # Voice input
+    if user_input.audio is not None:
+        with st.spinner("Converting voice to text..."):
+            spoken_question = transcribe_audio(
+                user_input.audio
+            )
+
+        if spoken_question:
+            question = " ".join(
+                part for part in
+                [question, spoken_question]
+                if part
+            )
+
+        elif not question:
+            st.warning(
+                "Could not recognise your voice. "
+                "Please try again or type your question."
+            )
+
 if question and question.strip():
     question = question.strip()
     previous = list(st.session_state.messages)
