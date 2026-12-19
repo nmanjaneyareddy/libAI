@@ -23,7 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urldefrag, urljoin, urlparse
 
 import requests
 import streamlit as st
-from voice_test.voice_module import transcribe_audio
+from voice_test.auto_voice import automatic_voice_input
 import xlrd
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
@@ -1479,40 +1479,21 @@ for item in st.session_state.messages:
 
 
 # --- Text and voice input integration ---
-user_input = st.chat_input(
-    "Type or speak your question...",
-    accept_audio=True,
-    audio_sample_rate=16000,
-    disabled=not bool(index.chunks)
-)
+
+# --- Automatic voice and text input ---
 
 question = ""
 
-if user_input is not None:
+if index.chunks:
+    question = automatic_voice_input()
 
-    # Existing text input
-    if user_input.text:
-        question = user_input.text.strip()
+typed_question = st.chat_input(
+    "Type your question...",
+    disabled=not bool(index.chunks)
+)
 
-    # Voice input
-    if user_input.audio is not None:
-        with st.spinner("Converting voice to text..."):
-            spoken_question = transcribe_audio(
-                user_input.audio
-            )
-
-        if spoken_question:
-            question = " ".join(
-                part for part in
-                [question, spoken_question]
-                if part
-            )
-
-        elif not question:
-            st.warning(
-                "Could not recognise your voice. "
-                "Please try again or type your question."
-            )
+if typed_question:
+    question = typed_question.strip()
 
 if question and question.strip():
     question = question.strip()
