@@ -4,7 +4,7 @@ source-backed answers, conversational follow-ups and optional diagnostics.
 Requires the existing repository's requirements.txt and assets/ directory.
 """
 from __future__ import annotations
-
+from analytics_logger import log_usage
 from difflib import SequenceMatcher
 import csv
 import io
@@ -1490,6 +1490,7 @@ if index.chunks:
         question = voice_chatbox()
 
 if question and question.strip():
+    query_start_time = time.perf_counter()
     question = question.strip()
     previous = list(st.session_state.messages)
     st.session_state.messages.append({"role": "user", "content": question})
@@ -1552,3 +1553,15 @@ if question and question.strip():
         show_links(links)
         st.session_state.messages.append({"role": "assistant", "content": answer,
                                           "links": links, "links_in_content": False})
+        try:
+    log_usage(
+        question=question,
+        response_time=time.perf_counter() - query_start_time,
+        status="Completed",
+        link_count=len(links),
+        model=get_setting("OLLAMA_MODEL", DEFAULT_MODEL),
+        version=VERSION
+    )
+except Exception:
+    pass
+
