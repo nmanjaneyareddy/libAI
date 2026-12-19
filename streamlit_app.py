@@ -23,7 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urldefrag, urljoin, urlparse
 
 import requests
 import streamlit as st
-from voice_test.auto_voice import automatic_voice_input
+from voice_test.voice_chatbox import voice_chatbox
 import xlrd
 from bs4 import BeautifulSoup
 from openpyxl import load_workbook
@@ -1480,20 +1480,12 @@ for item in st.session_state.messages:
 
 # --- Text and voice input integration ---
 
-# --- Automatic voice and text input ---
+# --- Integrated voice and text chatbox ---
 
 question = ""
 
 if index.chunks:
-    question = automatic_voice_input()
-
-typed_question = st.chat_input(
-    "Type your question...",
-    disabled=not bool(index.chunks)
-)
-
-if typed_question:
-    question = typed_question.strip()
+    question = voice_chatbox()
 
 if question and question.strip():
     question = question.strip()
