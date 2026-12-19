@@ -110,6 +110,11 @@ def log_usage(
             timeout=5
         )
 
+        logging.warning(
+            "LibAI analytics HTTP status: %s",
+            response.status_code
+        )
+
         response.raise_for_status()
 
         result = response.json()
