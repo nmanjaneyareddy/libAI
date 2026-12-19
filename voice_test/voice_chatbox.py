@@ -180,8 +180,6 @@ export default function(component) {
         setBusy(false);
         message("");
         emit("audio", String(reader.result).split(",")[1]);
-    }
-};
           }
         };
         reader.readAsDataURL(blob);
