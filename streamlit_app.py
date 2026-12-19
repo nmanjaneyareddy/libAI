@@ -1477,24 +1477,26 @@ for item in st.session_state.messages:
         if item.get("links") and not item.get("links_in_content"):
             show_links(item["links"])
 
-
-# --- Text and voice input integration ---
-
 # --- Integrated voice and text chatbox ---
+response_area = st.container()
 
 question = ""
 
 if index.chunks:
-    question = voice_chatbox()
+    if hasattr(st, "bottom"):
+        with st.bottom:
+            question = voice_chatbox()
+    else:
+        question = voice_chatbox()
 
 if question and question.strip():
     question = question.strip()
     previous = list(st.session_state.messages)
     st.session_state.messages.append({"role": "user", "content": question})
-    with st.chat_message("user"):
+    with response_area.chat_message("user"):
         st.markdown("**You**")
         st.markdown(question)
-    with st.chat_message("assistant"):
+    with response_area.chat_message("assistant"):
         st.markdown("**AI Assistant**")
         links = []
         retrieval_question, results = retrieve(index, question, previous)
