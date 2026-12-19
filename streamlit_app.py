@@ -1553,15 +1553,16 @@ if question and question.strip():
         show_links(links)
         st.session_state.messages.append({"role": "assistant", "content": answer,
                                           "links": links, "links_in_content": False})
-        try:
-    log_usage(
-        question=question,
-        response_time=time.perf_counter() - query_start_time,
-        status="Completed",
-        link_count=len(links),
-        model=get_setting("OLLAMA_MODEL", DEFAULT_MODEL),
-        version=VERSION
-    )
-except Exception:
-    pass
+            # --- LibAI Usage Analytics ---
+    try:
+        log_usage(
+            question=question,
+            response_time=time.perf_counter() - query_start_time,
+            status="Completed",
+            link_count=len(links),
+            model=get_setting("OLLAMA_MODEL", DEFAULT_MODEL),
+            version=VERSION
+        )
+    except Exception:
+        pass
 
