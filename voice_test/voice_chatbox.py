@@ -113,8 +113,8 @@ export default function(component) {
     const text = input.value.trim();
     if (!text) return;
     input.value = "";
-    setBusy(true);
-    message("Preparing your answer...");
+    setBusy(false);
+    message("");
     emit("text", text);
   };
   input.onkeydown = event => {
@@ -176,8 +176,12 @@ export default function(component) {
         const reader = new FileReader();
         reader.onerror = () => { setBusy(false); message("Could not read audio."); };
         reader.onload = () => {
-          if (!disposed) {
-            emit("audio", String(reader.result).split(",")[1]);
+        if (!disposed) {
+        setBusy(false);
+        message("");
+        emit("audio", String(reader.result).split(",")[1]);
+    }
+};
           }
         };
         reader.readAsDataURL(blob);
